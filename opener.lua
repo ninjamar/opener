@@ -2,8 +2,9 @@
 -- Amethyst does the tiling; this only creates the Space and puts the windows in it.
 --
 -- Open projects are detected from what is actually on each Space (VS Code window
--- titles, iTerm working directories), not from stored state. The only thing
--- stored is a recents list, in ~/.local/state/opener/recent.json.
+-- titles, iTerm working directories), not from stored state. Stored, in
+-- ~/.local/state/opener/: a recents list (recent.json) and the terminal tabs of
+-- frozen projects (frozen.json; Tab then Enter in the picker freezes).
 
 local M = {}
 
@@ -13,9 +14,15 @@ local SPACE_SETTLE = 0.8 -- wait after a Mission Control switch (hs.spaces.gotoS
 local ARRIVE_SETTLE = 0.2 -- wait after a keyboard switch, for windows to become visible
 local RECENT_DIR = os.getenv("HOME") .. "/.local/state/opener"
 local RECENT_PATH = RECENT_DIR .. "/recent.json"
+local FROZEN_PATH = RECENT_DIR .. "/frozen.json"
+local SHELLS = { zsh = true, bash = true, fish = true, sh = true, dash = true, ksh = true, tcsh = true, csh = true, login = true }
 
 local cfg = {}
 local recent = {} -- project path -> last-used unix time
+local frozen = {} -- project path -> { time, tabs = { { path, cmd } } }
+local freezeMode = false -- picker: Tab toggles; Enter then freezes instead of opening
+local tabTap -- eventtap that watches for Tab while the picker is showing
+local pickerEntries = {} -- rows behind the picker, re-rendered when freezeMode flips
 local codeTitles = {} -- VS Code window id -> last seen title
 local codeFilter -- all-Spaces VS Code window filter, kept alive for title lookups
 local allFilter -- all-Spaces filter over every app, to tell whether a Space is empty
@@ -129,6 +136,23 @@ local function touch(path)
   hs.json.write(recent, RECENT_PATH, true, true)
 end
 
+local function loadFrozen()
+  local ok, t = pcall(hs.json.read, FROZEN_PATH)
+  frozen = (ok and type(t) == "table") and t or {}
+end
+
+local function saveFrozen()
+  hs.execute("mkdir -p " .. shellQuote(RECENT_DIR))
+  hs.json.write(frozen, FROZEN_PATH, true, true)
+end
+
+local function discardFrozen(path)
+  if frozen[path] then
+    frozen[path] = nil
+    saveFrozen()
+  end
+end
+
 -- projects ----------------------------------------------------------------
 
 local function discoverProjects()
@@ -217,6 +241,65 @@ local function itermCwds()
     end
   end
   return cwds
+end
+
+-- Every iTerm tab in the windows listed in `inSpace` (a set of window ids), in
+-- window then tab order, as { path, cmd }. cmd is the foreground command when
+-- the tab isn't sitting at a shell prompt.
+local function snapshotTabs(inSpace)
+  local ok, out = hs.osascript.applescript([[
+    if application "iTerm" is not running then return ""
+    set res to ""
+    set sep to ASCII character 31
+    tell application "iTerm"
+      repeat with w in windows
+        set wid to id of w
+        set i to 0
+        repeat with t in tabs of w
+          set i to i + 1
+          try
+            set s to current session of t
+            set p to ""
+            set j to ""
+            set c to ""
+            tell s to set p to (variable named "path")
+            try
+              tell s to set j to (variable named "jobName")
+            end try
+            try
+              tell s to set c to (variable named "commandLine")
+            end try
+            set res to res & wid & sep & p & sep & j & sep & c & linefeed
+          end try
+        end repeat
+      end repeat
+    end tell
+    return res
+  ]])
+  local tabs = {}
+  if not (ok and type(out) == "string") then return tabs end
+  for line in out:gmatch("[^\r\n]+") do
+    local f = {}
+    for field in (line .. "\31"):gmatch("([^\31]*)\31") do f[#f + 1] = field end
+    local id, path, job, cmdline = tonumber(f[1]), f[2], f[3] or "", f[4] or ""
+    if id and inSpace[id] and path and path ~= "" then
+      local name = job:gsub("^%-", ""):match("[^/]+$") or ""
+      local cmd
+      if name ~= "" and not SHELLS[name] then
+        cmd = (cmdline ~= "" and cmdline or job):gsub("[\r\n]+", " ")
+      end
+      tabs[#tabs + 1] = { path = path, cmd = cmd }
+    end
+  end
+  return tabs
+end
+
+local function spaceHasTerminal(space)
+  local inSpace = setOf(hs.spaces.windowsForSpace(space))
+  for id in pairs(itermCwds()) do
+    if inSpace[id] then return true end
+  end
+  return false
 end
 
 -- Accessibility only reliably shows windows on the current Space, so remember
@@ -322,10 +405,26 @@ local function ensureOnSpace(space)
   switchTo(space, function() switching = false end)
 end
 
-local function launchITerm(path)
-  local cmd = ("cd %s && clear"):format(shellQuote(path))
-  cmd = cmd:gsub("\\", "\\\\"):gsub('"', '\\"')
-  hs.osascript.applescript(([[
+local function asString(str)
+  return (str:gsub("\\", "\\\\"):gsub('"', '\\"'))
+end
+
+-- Opens an iTerm window with one tab per entry of `tabs` ({ path, cmd }). A
+-- tab's old command is typed at the prompt but not run.
+local function launchITerm(tabs)
+  local body = {}
+  local function add(line) body[#body + 1] = line end
+  for i, t in ipairs(tabs) do
+    if i > 1 then add("tell current window to create tab with default profile") end
+    add('tell current session of current window to write text "'
+      .. asString(("cd %s && clear"):format(shellQuote(t.path))) .. '"')
+    if t.cmd and t.cmd ~= "" then
+      add("delay 0.3")
+      add('tell current session of current window to write text "' .. asString(t.cmd) .. '" newline NO')
+    end
+  end
+  if #tabs > 1 then add("tell first tab of current window to select") end
+  hs.osascript.applescript([[
     set wasRunning to application "iTerm" is running
     tell application "iTerm"
       if not wasRunning then
@@ -337,9 +436,25 @@ local function launchITerm(path)
       else
         create window with default profile
       end if
-      tell current session of current window to write text "%s"
+      ]] .. table.concat(body, "\n") .. [[
+
     end tell
-  ]]):format(cmd))
+  ]])
+end
+
+-- Opens an iTerm window for `p` in `space`; `done` gets the window (or nil).
+local function launchTerminal(p, space, done)
+  local tabs = frozen[p.path] and frozen[p.path].tabs
+  if not (tabs and #tabs > 0) then tabs = { { path = p.path } } end
+  local termKnown = windowIds(ITERM_BUNDLE)
+  launchITerm(tabs)
+  waitFor(function()
+    ensureOnSpace(space)
+    return newWindow(ITERM_BUNDLE, termKnown)
+  end, 20, function(termWin)
+    if termWin then discardFrozen(p.path) end
+    done(termWin)
+  end)
 end
 
 -- Opens VS Code then iTerm (so Amethyst makes VS Code the main pane) and
@@ -355,12 +470,7 @@ local function launchInto(p, space)
     end, 20, function(codeWin)
       if codeWin then wins[#wins + 1] = codeWin end
 
-      local termKnown = windowIds(ITERM_BUNDLE)
-      launchITerm(p.path)
-      waitFor(function()
-        ensureOnSpace(space)
-        return newWindow(ITERM_BUNDLE, termKnown)
-      end, 20, function(termWin)
+      launchTerminal(p, space, function(termWin)
         if termWin then wins[#wins + 1] = termWin end
         if #wins < 2 then
           hs.alert.show(p.name .. ": only " .. #wins .. " of 2 windows appeared")
@@ -401,7 +511,17 @@ function M.open(p)
   touch(p.path)
   local existing = M.detect()[p.path]
   if existing then
-    switchTo(existing)
+    if frozen[p.path] and not spaceHasTerminal(existing) then
+      -- Open, but its terminal is frozen: bring the tabs back into this Space.
+      switchTo(existing, function()
+        launchTerminal(p, existing, function(termWin)
+          if termWin then hs.spaces.moveWindowToSpace(termWin, existing) end
+          switchTo(existing)
+        end)
+      end)
+    else
+      switchTo(existing)
+    end
     return
   end
 
@@ -447,10 +567,16 @@ function M.removeSpaceIfEmpty(space)
   removeSpace(space)
 end
 
-function M.close(p)
+-- opts.keepFrozen: don't discard the project's frozen tabs (used by freeze).
+function M.close(p, opts)
   local space = M.detect()[p.path]
   if not space then
-    hs.alert.show(p.name .. " isn't open")
+    if frozen[p.path] and not (opts and opts.keepFrozen) then
+      discardFrozen(p.path)
+      hs.alert.show(p.name .. ": frozen state discarded")
+    else
+      hs.alert.show(p.name .. " isn't open")
+    end
     return
   end
 
@@ -489,14 +615,33 @@ function M.close(p)
         hs.alert.show(p.name .. ": a window is still open (unsaved changes?), keeping Space")
         return
       end
+      if not (opts and opts.keepFrozen) then discardFrozen(p.path) end
       removeSpace(space)
     end)
   end)
 end
 
+-- Saves the project's terminal tabs, then closes it. Opening it again brings
+-- the tabs back.
+function M.freeze(p)
+  local space = M.detect()[p.path]
+  if not space then
+    hs.alert.show(p.name .. " isn't open")
+    return
+  end
+  local tabs = snapshotTabs(setOf(hs.spaces.windowsForSpace(space)))
+  if #tabs == 0 then
+    hs.alert.show(p.name .. ": no terminal tabs to freeze")
+    return
+  end
+  frozen[p.path] = { time = os.time(), tabs = tabs }
+  saveFrozen()
+  M.close(p, { keepFrozen = true })
+end
+
 -- picker ----------------------------------------------------------------
 
-local function buildChoices()
+local function buildEntries()
   local open = M.detect()
   local current = activeSpace()
   local projects = discoverProjects()
@@ -506,29 +651,60 @@ local function buildChoices()
     if open[p.path] == current then touch(p.path) end
   end
 
-  table.sort(projects, function(a, b)
-    local ao, bo = open[a.path] ~= nil, open[b.path] ~= nil
-    if ao ~= bo then return ao end
+  local entries = {}
+  for _, p in ipairs(projects) do
+    local space = open[p.path]
+    local f = frozen[p.path]
+    -- A frozen project that's open but has no terminal still has tabs to restore.
+    local restorable = f and (not space or not spaceHasTerminal(space))
+    entries[#entries + 1] = {
+      name = p.name,
+      path = p.path,
+      open = space ~= nil,
+      here = space ~= nil and space == current,
+      frozen = restorable and #f.tabs or nil,
+    }
+  end
+
+  table.sort(entries, function(a, b)
+    if a.open ~= b.open then return a.open end
+    if (a.frozen ~= nil) ~= (b.frozen ~= nil) then return a.frozen ~= nil end
     local ar, br = recent[a.path] or 0, recent[b.path] or 0
     if ar ~= br then return ar > br end
     return a.name:lower() < b.name:lower()
   end)
+  return entries
+end
 
+local function renderChoices()
   local choices = {}
-  for _, p in ipairs(projects) do
-    local space = open[p.path]
-    local sub = p.path
-    if space then
-      sub = sub .. (space == current and "  (this Space — ⇧↩ closes)" or "  (open — ↩ jumps, ⇧↩ closes)")
+  for _, e in ipairs(pickerEntries) do
+    local sub = e.path
+    if freezeMode then
+      sub = sub .. (e.open and "  (↩ freezes terminal tabs and closes)" or "  (not open)")
+    elseif e.frozen and e.open then
+      sub = sub .. ("  (open, terminal frozen with %d tab%s — ↩ restores it)"):format(e.frozen, e.frozen == 1 and "" or "s")
+    elseif e.frozen then
+      sub = sub .. ("  (frozen, %d tab%s — ↩ restores, ⇧↩ discards)"):format(e.frozen, e.frozen == 1 and "" or "s")
+    elseif e.open then
+      sub = sub .. (e.here and "  (this Space — ⇧↩ closes, Tab ↩ freezes)" or "  (open — ↩ jumps, ⇧↩ closes, Tab ↩ freezes)")
     end
     choices[#choices + 1] = {
-      text = (space and "● " or "") .. p.name,
+      text = (e.open and "● " or "") .. (e.frozen and "❄️ " or "") .. e.name,
       subText = sub,
-      name = p.name,
-      path = p.path,
+      name = e.name,
+      path = e.path,
     }
   end
   return choices
+end
+
+local PLACEHOLDER = "Open project (⇧↩ closes, Tab then ↩ freezes)"
+
+local function setFreezeMode(on)
+  freezeMode = on
+  chooser:placeholderText(on and "FREEZE: ↩ saves terminal tabs and closes (Tab cancels)" or PLACEHOLDER)
+  chooser:choices(renderChoices())
 end
 
 function M.showPicker()
@@ -538,14 +714,32 @@ function M.showPicker()
       local p = { name = choice.name, path = choice.path }
       if hs.eventtap.checkKeyboardModifiers().shift then
         M.close(p)
+      elseif freezeMode then
+        M.freeze(p)
       else
         M.open(p)
       end
     end)
-    chooser:placeholderText("Open project (⇧↩ closes)")
+    chooser:hideCallback(function()
+      if tabTap then tabTap:stop() end
+    end)
   end
-  chooser:choices(buildChoices())
+  if not tabTap then
+    -- Tab flips freeze mode. Swallowed so the chooser doesn't act on it.
+    tabTap = hs.eventtap.new({ hs.eventtap.event.types.keyDown }, function(event)
+      if event:getKeyCode() ~= hs.keycodes.map.tab then return false end
+      if event:getProperty(hs.eventtap.event.properties.keyboardEventAutorepeat) == 0 then
+        setFreezeMode(not freezeMode)
+      end
+      return true
+    end)
+  end
+  freezeMode = false
+  chooser:placeholderText(PLACEHOLDER)
+  pickerEntries = buildEntries()
+  chooser:choices(renderChoices())
   chooser:show()
+  tabTap:start()
 end
 
 -- setup -----------------------------------------------------------------
@@ -560,6 +754,7 @@ function M.setup(opts)
     cfg.switchKeys = { left = { { "alt" }, "]" }, right = { { "alt" }, "\\" } }
   end
   loadRecent()
+  loadFrozen()
 
   -- How long Hammerspoon lingers in Mission Control between steps (default 0.3).
   hs.spaces.MCwaitTime = cfg.mcWaitTime or 0.1
